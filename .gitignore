@@ -9,3 +9,6 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+# Raw Kaggle download (rebuild the loaded CSV with scripts/prepare_clinvar.py)
+data/raw/

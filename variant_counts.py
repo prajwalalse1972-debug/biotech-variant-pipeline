@@ -4,13 +4,14 @@
 Pipeline:  query (genes LEFT JOIN variants, GROUP BY gene)  ->  CSV  ->  labelled bar chart
 
 Usage:
-    python variant_counts.py                   # all genes, writes outputs/
-    python variant_counts.py --top 5           # only the 5 genes with the most variants
-    python variant_counts.py --exclude-empty   # leave out genes with zero variants
+    python variant_counts.py                          # top 20 genes, writes outputs/
+    python variant_counts.py --top 10                 # only the 10 genes with the most variants
+    python variant_counts.py --genes TP53,BRCA1,KRAS  # only the genes you name
     python variant_counts.py --help
 
-The database connection comes from DATABASE_URL (read from .env next to this
-script, or from the environment), or from --dsn.
+The CSV always lists every gene that passes the filters; --top only limits the chart
+and the terminal table. The database connection comes from DATABASE_URL (read from
+.env next to this script, or from the environment), or from --dsn.
 """
 
 import argparse
@@ -34,6 +35,7 @@ from psycopg2.extensions import parse_dsn  # noqa: E402
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUT = PROJECT_DIR / "outputs" / "variant_counts_by_gene.png"
 DEFAULT_TITLE = "Variants per gene"
+DEFAULT_TOP = 20
 
 # LEFT JOIN keeps genes that have no variants; COUNT(v.variant_id) counts them
 # as 0 (COUNT(*) would wrongly count the empty joined row as 1).
@@ -78,6 +80,18 @@ def fetch_counts(dsn: str) -> List[GeneCount]:
         conn.close()
 
 
+def select_genes(rows: Sequence[GeneCount], names: str) -> Tuple[List[GeneCount], List[str]]:
+    """Keep only the named genes (case-insensitive). Names not in the database come back
+    in the second list and are added with a count of 0."""
+    wanted = list(dict.fromkeys(n.strip() for n in names.split(",") if n.strip()))
+    by_symbol = {symbol.upper(): (symbol, n) for symbol, n in rows}
+    chosen = [by_symbol[w.upper()] for w in wanted if w.upper() in by_symbol]
+    missing = [w for w in wanted if w.upper() not in by_symbol]
+    chosen += [(w.upper(), 0) for w in missing]
+    chosen.sort(key=lambda r: (-r[1], r[0]))
+    return chosen, missing
+
+
 def write_csv(rows: Sequence[GeneCount], path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh, lineterminator="\n")
@@ -102,16 +116,18 @@ def plot_counts(rows: Sequence[GeneCount], out_png: Path, title: str, subtitle: 
     x = range(len(rows))
     many = len(rows) > 12
 
-    fig, ax = plt.subplots(figsize=(max(6.5, 0.62 * len(rows) + 2.5), 4.6))
+    width = min(max(6.5, 0.55 * len(rows) + 2.5), 16)
+    fig, ax = plt.subplots(figsize=(width, 4.8))
 
     bars = ax.bar(x, counts, width=0.62, color=BAR_COLOR, zorder=2)
     ax.bar_label(bars, labels=["{:,}".format(n) for n in counts],
-                 padding=3, fontsize=9, color=TEXT_PRIMARY)
+                 padding=3, fontsize=8.5 if many else 9, color=TEXT_PRIMARY)
 
     # Gene symbols are italicised by HGNC convention.
     ax.set_xticks(list(x))
     ax.set_xticklabels(genes, fontstyle="italic", fontsize=10, color=TEXT_PRIMARY,
-                       rotation=45 if many else 0, ha="right" if many else "center")
+                       rotation=45 if many else 0, ha="right" if many else "center",
+                       rotation_mode="anchor" if many else "default")
     ax.set_xlabel("Gene", fontsize=10, color=TEXT_SECONDARY, labelpad=8)
     ax.set_ylabel("Number of variants", fontsize=10, color=TEXT_SECONDARY, labelpad=8)
 
@@ -156,8 +172,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--out", type=Path, default=DEFAULT_OUT,
                    help="output PNG path; an .svg and .csv with the same name are written next to it "
                         "(default: outputs/variant_counts_by_gene.png)")
-    p.add_argument("--top", type=positive_int, default=None, metavar="N",
-                   help="only plot the N genes with the most variants")
+    p.add_argument("--top", type=positive_int, default=DEFAULT_TOP, metavar="N",
+                   help="chart the N genes with the most variants (default: %(default)s); "
+                        "the CSV always lists every gene")
+    p.add_argument("--genes", default=None, metavar="LIST",
+                   help="only these genes, comma-separated, e.g. TP53,BRCA1,KRAS")
     p.add_argument("--exclude-empty", action="store_true",
                    help="leave out genes that have zero variants")
     p.add_argument("--title", default=DEFAULT_TITLE, help="chart title (default: %(default)s)")
@@ -177,7 +196,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     where = describe_dsn(dsn)
     try:
-        rows = fetch_counts(dsn)
+        all_rows = fetch_counts(dsn)
     except psycopg2.OperationalError as exc:
         print("error: could not connect to the database at {}.\n"
               "  Is it running? Start it with:  docker compose up -d\n"
@@ -189,25 +208,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               "  Details: {}".format(where, str(exc).strip()), file=sys.stderr)
         return 1
 
+    total_variants = sum(n for _, n in all_rows)
+    rows = all_rows
+    missing: List[str] = []
+    if args.genes:
+        rows, missing = select_genes(all_rows, args.genes)
     if args.exclude_empty:
         rows = [r for r in rows if r[1] > 0]
-    if args.top is not None:
-        rows = rows[:args.top]
     if not rows:
-        print("error: the query returned no genes, so there is nothing to plot.", file=sys.stderr)
+        print("error: no genes to plot (the database is empty, or no gene matched the filters).",
+              file=sys.stderr)
         return 1
 
-    print_table(rows)
+    shown = rows[:args.top]
+    print_table(shown)
+    if len(rows) > len(shown):
+        print("... and {:,} more genes in the CSV (use --top to chart more)".format(len(rows) - len(shown)))
+    if missing:
+        print("Not in the database, shown as 0: " + ", ".join(missing))
+    print("Database: {:,} variants across {:,} genes".format(total_variants, len(all_rows)))
 
     out_png = args.out if args.out.suffix.lower() == ".png" else args.out.with_suffix(".png")
     out_png.parent.mkdir(parents=True, exist_ok=True)
     csv_path = out_png.with_suffix(".csv")
     write_csv(rows, csv_path)
 
-    total = sum(n for _, n in rows)
     dbname = parse_dsn(dsn).get("dbname", "database")
-    subtitle = "{:,} variants across {} genes  ·  database: {}".format(total, len(rows), dbname)
-    plot_counts(rows, out_png, args.title, subtitle)
+    if args.genes:
+        subtitle = "{} selected genes  ·  {:,} variants  ·  database: {}".format(
+            len(shown), sum(n for _, n in shown), dbname)
+    elif len(shown) < len(all_rows):
+        subtitle = "Top {} of {:,} genes  ·  {:,} variants in total  ·  database: {}".format(
+            len(shown), len(all_rows), total_variants, dbname)
+    else:
+        subtitle = "{:,} variants across {} genes  ·  database: {}".format(
+            total_variants, len(all_rows), dbname)
+    plot_counts(shown, out_png, args.title, subtitle)
 
     print("\nWrote:\n  {}\n  {}\n  {}".format(out_png, out_png.with_suffix(".svg"), csv_path))
     return 0
