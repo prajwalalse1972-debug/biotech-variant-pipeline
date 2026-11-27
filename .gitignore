@@ -1,0 +1,11 @@
+# Local environment (recreate with: python -m venv .venv)
+.venv/
+venv/
+
+# Local settings; .env.example is the shared template
+.env
+
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

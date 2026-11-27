@@ -1,0 +1,8 @@
+# Normalise line endings so a Windows checkout works with the Linux database container.
+* text=auto
+*.sql text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+.env* text eol=lf
+*.png binary
